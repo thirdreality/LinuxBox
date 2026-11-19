@@ -661,6 +661,15 @@ print_info "Removing hassio/homeassistant/thread and thirdreality paths (done)"
 /usr/bin/sync
 sleep 0.5
 
+# Clear the enrol flag before the network goes: supervisor 3.0.0 refuses to
+# provision an already-enrolled box ("Already enrolled, refusing provisioning"),
+# so a factory-reset box must lose the flag or it can never be set up again.
+# Best effort: an absent flag is the normal case on a box that never enrolled.
+if [ -e "/var/lib/hubv3-supervisor/enrolled" ]; then
+    rm -rf /var/lib/hubv3-supervisor/enrolled || true
+    print_info "Removed /var/lib/hubv3-supervisor/enrolled (enrol flag)"
+fi
+
 print_info "Removing NetworkManager connections (start)"
 if [ -e "/usr/bin/nmcli" ]; then
     nmcli -t -f UUID con show | xargs -I {} nmcli con delete uuid {} 2>/dev/null || true
