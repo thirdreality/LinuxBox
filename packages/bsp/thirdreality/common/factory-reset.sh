@@ -12,8 +12,6 @@ NAT44_SERVICE="/etc/init.d/otbr-nat44"
 OTBR_FIREWALL_SCRIPT="/usr/lib/thirdreality/otbr-firewall.sh"
 SYSCTL_ACCEPT_RA_FILE="/etc/sysctl.d/60-otbr-accept-ra.conf"
 SYSCTL_IP_FORWARD_FILE="/etc/sysctl.d/60-otbr-ip-forward.conf"
-RESTORE_APT_SERVICES="${RESTORE_APT_SERVICES:-0}"
-DPKG_LOCK_MAX_WAIT="${DPKG_LOCK_MAX_WAIT:-30}"
 
 DPKG_LOCK_FILES=(
     "/var/lib/dpkg/lock-frontend"
@@ -26,7 +24,6 @@ DPKG_READY=0
 function _ts() { date '+%Y-%m-%d %H:%M:%S'; }
 function print_info()  { echo -e "\e[1;34m[$( _ts )] [${SCRIPT}] INFO:\e[0m $1"; }
 function print_error() { echo -e "\e[1;31m[$( _ts )] [${SCRIPT}] ERROR:\e[0m $1"; }
-function print_request() { echo -n -e "\e[1;34m[$( _ts )] [${SCRIPT}] INFO:\e[0m $1"; }
 
 # Helper: check whether a systemd service unit exists on this system.
 # Returns 0 if the unit is known, non-zero otherwise.
@@ -34,18 +31,6 @@ service_exists() {
     local unit="$1"
     systemctl list-unit-files "$unit" >/dev/null 2>&1 || systemctl status "$unit" >/dev/null 2>&1
 }
-
-repositories_to_remove=(
-    "ghcr.io/home-assistant/odroid-n2-homeassistant"
-    "ghcr.io/home-assistant/aarch64-hassio-supervisor"
-    "homeassistant/aarch64-addon-matter-server"
-    "homeassistant/aarch64-addon-otbr"
-    "ghcr.io/home-assistant/aarch64-hassio-dns"
-    "ghcr.io/home-assistant/aarch64-hassio-cli"
-    "ghcr.io/home-assistant/aarch64-hassio-multicast"
-    "ghcr.io/home-assistant/aarch64-hassio-audio"
-    "ghcr.io/home-assistant/aarch64-hassio-observer"
-)
 
 error_handler() {
     local lineno=$1
@@ -439,29 +424,6 @@ remove_matter2mqtt()
     print_info "remove_matter2mqtt (done)"
 }
 
-remove_openhab()
-{
-    if ! service_exists "openhab.service"; then
-        print_info "openhab.service not found; skipping remove_openhab"
-        return 0
-    fi
-
-    print_info "remove_openhab (start)"
-    /usr/bin/systemctl stop openhab.service > /dev/null 2>&1 || true
-    /usr/bin/systemctl disable openhab.service > /dev/null 2>&1 || true
-
-    apt-get purge -y openhab* > /dev/null 2>&1 || true
-    apt-get purge -y openjdk-17-jre* > /dev/null 2>&1 || true
-
-    rm -rf /usr/share/keyrings/openhab.gpg > /dev/null 2>&1 || true
-    rm -rf /etc/apt/sources.list.d/openhab.list > /dev/null 2>&1 || true
-    rm -rf /var/log/openhab > /dev/null 2>&1 || true
-
-    apt-get autoremove -y >/dev/null 2>&1 || true
-    systemctl daemon-reload || true
-    print_info "remove_openhab (done)"
-}
-
 remove_music_assistant()
 {
     if ! service_exists "music-assistant.service"; then
@@ -624,9 +586,6 @@ fi
 
 /usr/bin/sync
 
-# remove openhab
-remove_openhab
-
 remove_music_assistant
 
 print_info "Purging remaining thirdreality packages (start)"
@@ -644,7 +603,6 @@ print_info "Purging remaining thirdreality packages (done)"
 print_info "Removing hassio/homeassistant/thread and thirdreality paths (start)"
 rm -rf /usr/share/hassio > /dev/null 2>&1 || true
 rm -rf /var/lib/homeassistant > /dev/null 2>&1 || true
-rm -rf /var/lib/thread  > /dev/null 2>&1 || true
 # /lib/thirdreality/conf/ 不再清空:里面的 configuration_blz.yaml.default /
 # configuration_zigate.yaml.default / mosquitto.conf.default 是
 # **thirdreality-zigbee-mqtt 包拥有的文件**(dpkg -S /lib/thirdreality/conf/... 可查),
@@ -668,6 +626,13 @@ sleep 0.5
 if [ -e "/var/lib/hubv3-supervisor/enrolled" ]; then
     rm -rf /var/lib/hubv3-supervisor/enrolled || true
     print_info "Removed /var/lib/hubv3-supervisor/enrolled (enrol flag)"
+fi
+
+# Remove the supervisor's host state file if present. A box that never got that
+# far simply doesn't have it, so absence is normal and skipped silently.
+if [ -e "/var/lib/hubv3-supervisor/host" ]; then
+    rm -rf /var/lib/hubv3-supervisor/host || true
+    print_info "Removed /var/lib/hubv3-supervisor/host"
 fi
 
 print_info "Removing NetworkManager connections (start)"
