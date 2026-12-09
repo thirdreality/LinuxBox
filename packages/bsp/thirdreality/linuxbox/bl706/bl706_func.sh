@@ -60,6 +60,9 @@ flash_zigbee()
 }
 
 
+# When sourced by bl706_upgrade.sh, only load the GPIO helpers above.
+[ -n "$BL706_LIB_ONLY" ] && return 0
+
 case "$1" in
     start)
     echo "BL706: start..."

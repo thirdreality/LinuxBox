@@ -79,6 +79,43 @@ install_docker_debs() {
     sudo apt-get install -f -y > /dev/null 
 }
 
+# Create the default appliance login account (OrangePi-style shushi/shushi).
+# Armbian's firstlogin user creation is disabled in this fork (add_user is commented
+# out in packages/bsp/common/usr/lib/armbian/armbian-firstlogin), so without this the
+# image only ships root.
+#
+# Deliberately unprivileged: no sudo, and only the groups needed for the allowed
+# capabilities:
+#   netdev          - NetworkManager polkit rules (nmcli can change WiFi)
+#   plugdev         - udisks2 polkit rules (USB drives automount)
+#   systemd-journal - read journalctl logs for diagnostics
+# No disk/input/bluetooth/audio/video/render/dialout, and no sudo group.
+create_default_user() {
+	local username="shushi"
+	local password="shushi"
+	local group
+
+	if ! id "$username" > /dev/null 2>&1; then
+		echo "Creating default user [$username] ..."
+		adduser --quiet --disabled-password --gecos "ThirdReality" --shell /bin/bash "$username"
+		echo "$username:$password" | chpasswd
+	fi
+
+	# Only these groups; the account is read-only outside network/USB.
+	for group in netdev plugdev systemd-journal; do
+		usermod -aG "$group" "$username" 2> /dev/null || true
+	done
+
+	# Drop anything a previous image or adduser default may have granted.
+	# disk/input are effectively root-equivalent; sudo is full root.
+	for group in sudo audio video disk tty users games dialout input bluetooth render ssh; do
+		gpasswd -d "$username" "$group" > /dev/null 2>&1 || true
+	done
+
+	# Uncomment to require a password change on first login:
+	# chage -d 0 "$username"
+}
+
 InstallForHubV3() {
 
 	echo "InstallForHubV3 ..."
@@ -208,7 +245,7 @@ InstallForHubV3() {
 	MOSQUITTO_DIR="/etc/mosquitto"
 	mkdir -p "$MOSQUITTO_DIR"
 	if command -v mosquitto_passwd >/dev/null 2>&1; then
-		# Default credentials: thirdreality / thirdreality
+		# Default MQTT credentials: thirdreality / thirdreality
 		mosquitto_passwd -b -c "$MOSQUITTO_DIR/passwd" thirdreality thirdreality
 		chown mosquitto:mosquitto "$MOSQUITTO_DIR/passwd" 2>/dev/null || true
 		chmod 0600 "$MOSQUITTO_DIR/passwd" 2>/dev/null || true
@@ -238,6 +275,8 @@ MOSQ_EOF
 	rm -rf /usr/lib/firmware/qcom
 	rm -rf /usr/lib/firmware/{aic8800,ap6210,ap6212,ap6275p,ath10k,ath11k,ath12k,mediatek,novatek,rtw88,rtw89}
 	rm -rf /usr/lib/linux-image-$(uname -r)/rockchip
+
+	create_default_user
 }
 
 InstallOpenMediaVault() {

@@ -490,7 +490,6 @@ update_firmware_for_debug()
 
     echo "[DEBUG-FW] PATH at entry: $PATH" >&2
 
-    local fw_dir="/usr/lib/firmware/bl706/partition_1m_images"
     local flasher_bin="/usr/lib/firmware/bl706/bl706_func.sh"
     local bl706_env_path="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"  # ensure python3 resolves to system interpreter
 
@@ -501,8 +500,6 @@ update_firmware_for_debug()
         if [ -e "/usr/local/bin/supervisor" ]; then
             /usr/local/bin/supervisor led sys_firmware_updating  || true
         fi
-
-        install -m 0644 "$DEBUG_FIRMWARE_DIR/blz_whole_img.bin" "$fw_dir/blz_whole_img.bin"
 
         local ha_running="no"
         local z2m_running="no"
@@ -519,7 +516,7 @@ update_firmware_for_debug()
         fi
 
         if [ -x "$flasher_bin" ]; then
-            PATH="$bl706_env_path" "$flasher_bin" flash blz || true
+            PATH="$bl706_env_path" "$flasher_bin" flash blz "$DEBUG_FIRMWARE_DIR/blz_whole_img.bin" || true
         else
             echo "[DEBUG-FW][WARN] Flasher binary not found or not executable: $flasher_bin" >&2
         fi
@@ -546,8 +543,6 @@ update_firmware_for_debug()
             /usr/local/bin/supervisor led sys_firmware_updating  || true
         fi
 
-        install -m 0644 "$DEBUG_FIRMWARE_DIR/thread_whole_img.bin" "$fw_dir/thread_whole_img.bin"
-
         local otbr_running="no"
         systemctl is-active --quiet otbr-agent.service && otbr_running="yes" || true
 
@@ -557,7 +552,7 @@ update_firmware_for_debug()
         fi
 
         if [ -x "$flasher_bin" ]; then
-            PATH="$bl706_env_path" "$flasher_bin" flash thread || true
+            PATH="$bl706_env_path" "$flasher_bin" flash thread "$DEBUG_FIRMWARE_DIR/thread_whole_img.bin" || true
         else
             echo "[DEBUG-FW][WARN] Flasher binary not found or not executable: $flasher_bin" >&2
         fi

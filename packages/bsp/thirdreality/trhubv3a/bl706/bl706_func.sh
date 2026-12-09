@@ -74,35 +74,30 @@ bflb_pip_install_dependence()
 flash_firmware()
 {
     mode=$1
-    image_size=$2
-    image_size_dir=""
-
-    if [ "$image_size" = "1m" ]; then
-        image_size_dir="partition_1m_images"
-    elif [ "$image_size" = "2m" ]; then
-        image_size_dir="partition_1m_images" # 2m is not supported yet
-    else
-        echo "Invalid image size: $image_size. Use '1m' or '2m'."
-        exit 1    
-    fi
+    image_path=$2
 
     if [ "$mode" = "zigbee" ]; then
         port="/dev/ttyAML3"
-        firmware="/usr/lib/firmware/bl706/${image_size_dir}/blz_whole_img.bin"
-        #firmware="/usr/lib/firmware/bl706/${image_size_dir}/zigate_whole_img.bin"
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/blz_whole_img.bin}"
+        #firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigate_whole_img.bin}"
     elif [ "$mode" = "zigate" ]; then
         port="/dev/ttyAML3"
-        firmware="/usr/lib/firmware/bl706/${image_size_dir}/zigate_whole_img.bin"
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigate_whole_img.bin}"
         mode="zigbee"  # Set mode to zigbee for subsequent processing
     elif [ "$mode" = "blz" ]; then
         port="/dev/ttyAML3"
-        firmware="/usr/lib/firmware/bl706/${image_size_dir}/blz_whole_img.bin"
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/blz_whole_img.bin}"
         mode="zigbee"  # Set mode to zigbee for subsequent processing
     elif [ "$mode" = "thread" ]; then
         port="/dev/ttyAML6"
-        firmware="/usr/lib/firmware/bl706/${image_size_dir}/thread_whole_img.bin"
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/thread_whole_img.bin}"
     else
         echo "Invalid mode: $mode. Use 'zigbee', 'zigate', 'blz' or 'thread'."
+        exit 1
+    fi
+
+    if [ ! -f "$firmware" ]; then
+        echo "Firmware not found: $firmware"
         exit 1
     fi
 
@@ -127,6 +122,9 @@ flash_firmware()
     disable_isp $mode
 }
 
+# When sourced by bl706_upgrade.sh, only load the GPIO helpers above.
+[ -n "$BL706_LIB_ONLY" ] && return 0
+
 case "$1" in
     start)
     mode=${2:-zigbee}  # default to zigbee if no second argument
@@ -144,11 +142,11 @@ case "$1" in
 
     flash)
     mode=${2:-zigbee}  # [zigbee|thread]: default to zigbee if no second argument
-    image_size=${3:-1m}  # [1m|2m]: default to 1m
-    echo "BL706: flash $mode with images size: $image_size ..."
-    flash_firmware $mode $image_size
-    disable_isp $mode
-    reset_module $mode
+    image_path=${3:-}  # optional image file path; empty uses the partition_images default
+    echo "BL706: flash $mode (image: ${image_path:-default}) ..."
+    flash_firmware "$mode" "$image_path"
+    disable_isp "$mode"
+    reset_module "$mode"
     ;;
 
     install)
@@ -157,7 +155,7 @@ case "$1" in
     ;;
 
     *)
-    echo "Usage: $0 {start [zigbee|thread]|restart [zigbee|thread]|flash [zigbee|thread] [1m|2m]|install}"
+    echo "Usage: $0 {start [zigbee|thread]|restart [zigbee|thread]|flash [zigbee|thread] [image_path]|install}"
     exit 1
     ;;
 esac
