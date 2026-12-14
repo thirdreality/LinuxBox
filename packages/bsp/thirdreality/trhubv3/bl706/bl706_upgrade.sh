@@ -118,6 +118,16 @@ load_lib() {   # borrow the GPIO helpers from the original script
     . "$BL706_FUNC"
 }
 
+ensure_tool() {   # first use: unpack the Bouffalo tool (bl706_func.sh does the same)
+    [ -f "$BFLB_TOOL" ] && return 0
+    [ -f "$BL706_DIR/bflb_iot.tar.gz" ] \
+        || { echo "ERROR: bflb tool not found: $BFLB_TOOL (and no $BL706_DIR/bflb_iot.tar.gz)"; return 1; }
+    echo "INFO: extracting $BL706_DIR/bflb_iot.tar.gz"
+    tar -xzf "$BL706_DIR/bflb_iot.tar.gz" -C "$BL706_DIR" \
+        || { echo "ERROR: failed to extract $BL706_DIR/bflb_iot.tar.gz"; return 1; }
+    [ -f "$BFLB_TOOL" ] || { echo "ERROR: bflb tool still missing after extraction: $BFLB_TOOL"; return 1; }
+}
+
 # ---------------------------------------------------------------- service management
 # Only used when BL706_MANAGE_SERVICES=1 (standalone); the supervisor sets it to 0
 # and only checks that the serial port is free.
@@ -358,14 +368,14 @@ cleanup() {
 flash_staged() {   # $1=chip
     chip=$1
     port=$(port_of "$chip") || { echo "ERROR: bad chip '$chip' (use zigbee|thread)"; exit 2; }
-    need timeout fuser gpioset grep tr cut awk "$PYTHON"
-    [ -f "$BFLB_TOOL" ] || { echo "ERROR: bflb tool not found: $BFLB_TOOL"; exit 7; }
+    need timeout fuser gpioset grep tr cut awk tar "$PYTHON"
     mkdir -p "$LOGDIR" "$STAGE" || { echo "ERROR: cannot create $LOGDIR / $STAGE"; exit 7; }
     img=$(staged_path "$chip")
     [ -f "$img" ] || { echo "ERROR: no staged image for $chip, run fetch first"; exit 4; }
     variant=$(detect_variant "$img" "$chip") && echo "INFO: variant=$variant"
 
     acquire_lock
+    ensure_tool || exit 7
 
     log="$LOGDIR/$chip-$(date +%Y%m%d-%H%M%S)"
     find "$LOGDIR" -type f -name "$chip-*" -mtime +"$LOG_KEEP_DAYS" -exec rm -f {} \; 2>/dev/null
@@ -391,7 +401,7 @@ flash_staged() {   # $1=chip
         [ "$n" -ge 3 ] && { echo "ERROR: flashing failed after $n attempts"; exit 6; }
     done
 
-    _cid=$(grep -o 'ChipID: [0-9a-f]*' "$log.try$n.log.txt" | awk '{print $2}')
+    _cid=$(grep -oE '[Cc]hip[Ii][Dd]: [0-9a-f]*' "$log.try$n.log.txt" | awk '{print $2}')
     [ -n "$_cid" ] && echo "INFO: chip_id=$_cid"
 
     disable_isp "$chip"
@@ -415,12 +425,18 @@ doctor() {
     done
     chk "bl706_func.sh exists ($BL706_FUNC)"            test -f "$BL706_FUNC"
     chk "bl706_func.sh has BL706_LIB_ONLY guard"        grep -q 'BL706_LIB_ONLY' "$BL706_FUNC"
-    chk "bflb tool exists ($BFLB_TOOL)"                 test -f "$BFLB_TOOL"
-    chk "bflb tmp dir writable ($BL706_DIR/bflb_iot/chips/bl702/img_create_iot)" \
-        sh -c "mkdir -p '$BL706_DIR/bflb_iot/chips/bl702/img_create_iot' && test -w '$BL706_DIR/bflb_iot/chips/bl702/img_create_iot'"
-    chk "bflb loader dir writable ($BL706_DIR/bflb_iot/chips/bl702/eflash_loader)" \
-        test -w "$BL706_DIR/bflb_iot/chips/bl702/eflash_loader"
-    for m in serial Crypto ecdsa portalocker; do
+    chk "bflb tool extracted or tarball present" \
+        sh -c "test -f '$BFLB_TOOL' || test -f '$BL706_DIR/bflb_iot.tar.gz'"
+    if [ -d "$BL706_DIR/bflb_iot" ]; then
+        chk "bflb tmp dir writable ($BL706_DIR/bflb_iot/chips/bl702/img_create_iot)" \
+            test -w "$BL706_DIR/bflb_iot/chips/bl702/img_create_iot"
+        chk "bflb loader dir writable ($BL706_DIR/bflb_iot/chips/bl702/eflash_loader)" \
+            test -w "$BL706_DIR/bflb_iot/chips/bl702/eflash_loader"
+    else
+        chk "bflb package not extracted yet; $BL706_DIR writable" \
+            test -w "$BL706_DIR"
+    fi
+    for m in serial Crypto ecdsa portalocker pylink cklink; do
         chk "python module: $m"                         "$PYTHON" -c "import $m"
     done
     chk "stage dir writable ($STAGE)"  sh -c "mkdir -p '$STAGE' && touch '$STAGE/.w' && rm -f '$STAGE/.w'"
