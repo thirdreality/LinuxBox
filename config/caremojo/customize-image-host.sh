@@ -23,8 +23,8 @@ CARE_MOJO_BUNDLE_DIR="${CARE_MOJO_BUNDLE_DIR:-${SRC}/cache/sources/caremojo-offl
 # build it carries, and a stray or half-copied download must not silently become
 # the next release.
 CARE_MOJO_REPO="${CARE_MOJO_REPO:-peakmojo/audio-hub}"
-CARE_MOJO_RELEASE="${CARE_MOJO_RELEASE:-p3-golden-1}"
-CARE_MOJO_BUNDLE="${CARE_MOJO_BUNDLE:-caremojo-trhub-v3-offline-p3-golden-1.tar.gz}"
+CARE_MOJO_RELEASE="${CARE_MOJO_RELEASE:-usb-20261202}"
+CARE_MOJO_BUNDLE="${CARE_MOJO_BUNDLE:-caremojo-hub-offline-20261202.tar.gz}"
 CARE_MOJO_STAGE_NAME="caremojo-offline-stage"
 
 caremojo_should_run() {

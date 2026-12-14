@@ -19,6 +19,9 @@ ubuntu-*-cloudimg-console.log
 /*userpatches*/
 /userpatches
 
+# Manually downloaded CareMojo bundles contain provisioning credentials.
+/temp/caremojo-*-offline-*.tar.gz*
+
 ### General annoyances ###
 .DS_Store
 *~

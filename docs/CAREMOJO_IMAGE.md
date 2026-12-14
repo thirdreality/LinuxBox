@@ -12,8 +12,10 @@ artifact the production line installs, and CareMojo's own
 
 ```sh
 # on an x86-64 Linux builder with docker
-./make-armbian-build-release.sh -b hubv3caremojo -d us -r v2.14.01.55
+./make-armbian-build-release.sh -b hubv3caremojo -d us
 ```
+
+The script uses its default firmware version. Add `-r v2.14.01.56` to pin this build.
 
 Output: `output/images/caremojo_armbian_24.11_bookworm_<kernel>_<rev>.burn.img.zip`,
 flashed with the Amlogic USB Burning Tool (same as `hubv3`).
@@ -21,15 +23,16 @@ flashed with the Amlogic USB Burning Tool (same as `hubv3`).
 ## Where the application comes from
 
 `config/caremojo/customize-image-host.sh` runs on the build host and stages the
-approved offline bundle from the `p3-golden-1` GitHub Release. That is the same
-bundle the production line copies to a USB stick.
+**Hub** offline bundle from the `usb-20261202` GitHub Release, not the separate
+Pod package. Its `BUILD_INFO` records build `20261202` and audio-hub commit
+`edffb499466cd69d1ded8179b05a8335a1ae6d09`.
 
 | variable | default | meaning |
 |---|---|---|
 | `CARE_MOJO_BUNDLE_DIR` | `$SRC/cache/sources/caremojo-offline` | where the bundle is cached |
 | `CARE_MOJO_REPO` | `peakmojo/audio-hub` | the Repository the Release lives in |
-| `CARE_MOJO_RELEASE` | `p3-golden-1` | the Release tag to download |
-| `CARE_MOJO_BUNDLE` | `caremojo-trhub-v3-offline-p3-golden-1.tar.gz` | the asset inside that Release |
+| `CARE_MOJO_RELEASE` | `usb-20261202` | the Release tag to download |
+| `CARE_MOJO_BUNDLE` | `caremojo-hub-offline-20261202.tar.gz` | the Hub asset inside that Release |
 
 The bundle is chosen **by name**, not "newest file in the directory": the image
 records which build it carries, and a stray or half-copied download must not
@@ -63,22 +66,23 @@ The commit the bundle was built from is printed at build time
 (`CareMojo bundle built from <sha>`) and lands inside the image as
 `/opt/caremojo/audio-hub/INSTALLED_SHA`.
 
-### Upgrading to a newer Release
+### Offline builds and upgrades
 
-Either point the variables at the new Release and let the build fetch it:
+Without `gh`, download the Hub archive and its matching `.sha256` into `temp/`.
+From the repository root, populate the cache before running the build above:
 
 ```sh
-CARE_MOJO_RELEASE=p3-golden-2 \
-CARE_MOJO_BUNDLE=caremojo-trhub-v3-offline-p3-golden-2.tar.gz \
-  ./make-armbian-build-release.sh -b hubv3caremojo -d us -r v2.14.01.55
+bundle=caremojo-hub-offline-20261202.tar.gz
+dir=cache/sources/caremojo-offline
+mkdir -p "$dir"
+install -m 600 "temp/$bundle" "temp/$bundle.sha256" "$dir/"
+(cd "$dir" && sha256sum -c "$bundle.sha256")
 ```
 
-...or copy both files into `CARE_MOJO_BUNDLE_DIR` by hand and set
-`CARE_MOJO_BUNDLE` to its name; no download is attempted. This is the only path
-when the builder has no `gh` or no GitHub access.
-
-The cache is keyed by file name, so a new name downloads once and the previous
-bundle stays on disk for rollback. Nothing in either hook has to change.
+For another release, change **both** `CARE_MOJO_RELEASE` and `CARE_MOJO_BUNDLE`.
+The cache is keyed by file name, not tag. For example, to roll back to the
+previous bundle, use `p3-golden-1` and `caremojo-trhub-v3-offline-p3-golden-1.tar.gz`.
+Do not commit the archives or distribute the resulting image publicly.
 
 ## What ends up in the image
 
@@ -89,11 +93,11 @@ tree the image shipped.
 | path | contents |
 |---|---|
 | `/opt/caremojo/audio-hub` | the bundle's `audio-hub.tar.gz`, unpacked (code, 8 aarch64 binaries, watch firmware) |
-| `/opt/caremojo/audio-hub/packaging/hub/offline/` | the offline cache, kept: 185 `.deb`, 11 `.whl`, the Tailscale tgz |
+| `/opt/caremojo/audio-hub/packaging/hub/offline/` | the offline cache, kept: 403 `.deb`, 11 `.whl`, the Tailscale tgz |
 | `/opt/caremojo/audio-hub/venv` | Python venv built from the offline wheels |
 | `/opt/caremojo/audio-hub/INSTALLED_SHA` | the commit the bundle was built from |
 | `/opt/caremojo/update.sh` | OTA updater, outside the app tree |
-| `/etc/systemd/system/` | their units + `run-caremojo\x2dwatch.mount`, enabled (not started) |
+| `/etc/systemd/system/` | core services and timers enabled but not started; watch mount unit installed for on-demand use |
 | `/etc/systemd/journald.conf.d/20-caremojo-persistent.conf` | persistent journal |
 | `/etc/udev/rules.d/99-caremojo-thirdreality-p1.rules` | P1 CDC/MSC device permissions |
 | `/etc/sudoers.d/caremojo-msc-remount` | the one command the service user may run as root |
@@ -143,10 +147,11 @@ enables the units itself, reading the list from the bundle's own
 really exists -- no symlink to a missing file. A unit that *is* installed but
 fails to enable **fails the build**: an image whose stack is installed but not
 enabled boots and looks fine, and only fails in the field.
-`caremojo-bt-select` (Intel 7265 only) is skipped. `caremojo-update.service` is
-**static** -- its unit file has no `[Install]` section at all, so it cannot be
-enabled and only `caremojo-update.timer` triggers it. The enable loop therefore
-skips it, and the timer owns the schedule (see *OTA* below).
+`caremojo-bt-select` (Intel 7265 only) is skipped. `caremojo-update.service`
+and `caremojo-wifi-guard.service` are static oneshots: only their `.timer` units
+are enabled. The WiFi guard checks for a driver hang every minute. The image
+hook also enables boot logging via `caremojo-boot-evidence.service` at
+`sysinit.target` and `caremojo-boot-complete.service` at `multi-user.target`.
 
 ## OTA: the box does not stay on the bundle
 
@@ -155,11 +160,10 @@ The bundle decides what a box boots with, not what it runs for long.
 **15 minutes**, and `caremojo-update.service` pulls the latest `hub-stable` code
 and applies it with a health check and automatic rollback.
 
-Measured on a flashed box: right after the flash `INSTALLED_SHA` read
-`b88fe1835408` (the bundle); the first timer run moved it to `99c3a9fb1228` and
-installed that revision's own systemd units, boot MSC gate and
-`caremojo-no-battery.conf`. A factory box therefore reaches `hub-stable` on its
-first boot and does **not** stay on `p3-golden-1`.
+On a box flashed with the previous `p3-golden-1` bundle, the first timer run
+moved `INSTALLED_SHA` from `b88fe1835408` to `99c3a9fb1228`. To verify the
+`usb-20261202` factory image, check for `edffb499466c` before connecting the
+box to the network. A later successful OTA can change the installed revision.
 
 Two consequences worth knowing:
 
@@ -176,8 +180,8 @@ Two consequences worth knowing:
 
 ## What is added on top of the bundle
 
-Their installer does not cover these; they exist because this is an Armbian
-image, or because the approved bundle predates the fix:
+The image hook adds Armbian-specific settings and checks what the installer
+has already configured:
 
 | item | why |
 |---|---|
@@ -188,7 +192,7 @@ image, or because the approved bundle predates the fix:
 | `/etc/t3r-release` | written per board name by the framework; without it the supervisor reports `Version v0.0.1` |
 | supervisor `required_any_of` includes `watch-to-cloud.service` | the bundle ships none of the four units it expects (HA / zigbee2mqtt / matter2mqtt / openhab), so it declared the box `SYS_SYSTEM_CORRUPTED` and blinked the LED white |
 | `BOARD=trhubv3` in `/etc/armbian-release` (the build board is still `trhubv3caremojo`) | two ThirdReality programs read `BOARD` and match `trhubv3` exactly: `/usr/local/bin/supervisor` for the device prefix (anything else falls to `default` = `3RCARE-`, the Care Hub prefix) and `/usr/lib/armbian/factory-reset.sh` `get_trhub_model()` (anything else takes the non-HubV3 branch). The hardware is a HubV3; `caremojo` is a software variant, and `VENDOR`, `os-release` and `t3r-release` already say so. Armbian's own scripts key on `BOARDFAMILY` (`trhub`) and `BOARD_NAME` (`TRHub-V3`), so they are unaffected. |
-| `bluetoothd` without its battery plugin | newer than the bundle. iOS serves Battery Level only over a paired link; the plugin makes BlueZ ask to pair, pairing fails, the kernel drops the link and the Admin app's WiFi setup ends in "The hub dropped the connection". |
+| `bluetoothd` without its battery plugin | `usb-20261202` installs `caremojo-no-battery.conf` itself. The image hook supplies it only when missing, to avoid interrupting iOS WiFi setup with a pairing request. |
 
 The BSP package is still `armbian-bsp-cli-trhubv3caremojo-current`, and reinstalling
 it writes `BOARD=trhubv3caremojo` back. It has no apt source, so that only happens
@@ -267,8 +271,8 @@ already done. Start at **step 3**:
 6. **Identity:** two paths, both end at `/etc/caremojo/device-auth.env`:
    - as `FACTORY_INSTALL.md` describes -- generate it in the Portal repo with
      `node scripts/provision-device-identity.mjs …` and copy it to the box;
-   - or let the first OTA land (see *OTA* above) and enrol over BLE with
-     characteristic `ca12b004`, which `p3-golden-1` does not have.
+   - or enrol over BLE with characteristic `ca12b004`. The `usb-20261202`
+     Hub binary includes it; the previous `p3-golden-1` needed an OTA first.
    Then `systemctl restart watch-to-cloud`. Until this step is done,
    `watch-to-cloud` logs `per-Hub credentials not configured: docking only` on
    every start. That message is expected, not a fault -- the unit still does the

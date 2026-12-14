@@ -34,7 +34,7 @@ echo "Usage: $0 [-b board:hubv3|hubv3a|hubv3b|hubv3l|hubv3caremojo|linuxbox] -d 
 board="trhubv3"
 board_label="hubv3"
 destination=""
-r3version="v2.14.01.55"
+r3version="v2.14.01.56"
 
 usage() {
     local status="${1:-1}"

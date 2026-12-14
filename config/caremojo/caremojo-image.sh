@@ -185,9 +185,8 @@ enable_caremojo_units() {
 				log "skipping ${name} (Intel 7265 only)"
 				continue
 				;;
-			caremojo-update.service)
-				# Its timer starts it. Enabling the oneshot would run an OTA
-				# on the first boot of every factory box.
+			caremojo-update.service | caremojo-wifi-guard.service)
+				# Static oneshots: enable their timers, not the services.
 				continue
 				;;
 		esac
@@ -225,11 +224,8 @@ confirm_p1_quirk() {
 	fi
 }
 
-# Newer than the approved bundle. iOS serves Battery Level only over a paired
-# link, so bluetoothd's battery plugin makes BlueZ ask the iPhone to pair, the
-# pairing fails, the kernel drops the link and the Admin app's WiFi setup ends in
-# "The hub dropped the connection". Safe to apply when their installer already
-# did it (it writes the same drop-in).
+# usb-20261202 installs this drop-in itself. Keep the fallback for older bundles:
+# without it the battery plugin can interrupt iOS WiFi setup by requesting pairing.
 bluetooth_no_battery() {
 	local dropin=/etc/systemd/system/bluetooth.service.d/caremojo-no-battery.conf
 	[[ -f "${dropin}" ]] && { log "bluetoothd battery plugin already disabled"; return 0; }
@@ -259,8 +255,7 @@ Main() {
 	run_vendor_installer
 	enable_caremojo_units
 
-	# What their installer leaves to us: things that exist only because this is
-	# an Armbian image, plus one fix newer than the approved bundle.
+	# Board integration and compatibility with older bundles.
 	confirm_p1_quirk
 	bluetooth_no_battery
 	branding_pass
