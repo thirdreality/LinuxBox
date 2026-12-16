@@ -100,6 +100,7 @@ exclude_patterns=(
     "zigbee-mqtt_"
     "thirdreality-bridge_"
     "matter2mqtt_"
+    "gm3server_"
 
     "openhab_"
     "music-assistant_"
@@ -1040,6 +1041,21 @@ install_zwave_debs()
     echo "Attempting to install Z-Wave debs..."
 }
 
+install_gm3server_debs() {
+    echo "Attempting to install GM3Server debs..."
+
+    gm3server_deb_file=$(find_latest_deb "gm3server_*.deb")
+    if [ -z "$gm3server_deb_file" ]; then
+        echo "No gm3server deb file found in $WORK_DIR" >&2
+        return 0
+    fi
+
+    install_deb_if_needed "$gm3server_deb_file" "gm3server"
+    apt-get install -f > /dev/null || true
+
+    return 0
+}
+
 # /boot is mounted read-only on trhub images to protect the boot partition from
 # corruption. Kernel package installation must write vmlinuz/initrd/dtb to /boot,
 # so temporarily remount it read-write around the dpkg operation and restore the
@@ -1433,6 +1449,7 @@ main_procedure()
         install_music_assistant_debs
         install_enocean_debs
         install_zwave_debs
+        install_gm3server_debs
 
         # install zigpy_handler
         #install_zigpy_handler_debs
