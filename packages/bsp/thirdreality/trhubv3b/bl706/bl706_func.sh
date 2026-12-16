@@ -77,21 +77,17 @@ flash_firmware()
 
     if [ "$mode" = "zigbee" ]; then
         port="/dev/ttyAML3"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/blz_whole_img.bin}"
-        #firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigate_whole_img.bin}"
-    elif [ "$mode" = "zigate" ]; then
-        port="/dev/ttyAML3"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigate_whole_img.bin}"
-        mode="zigbee"  # Set mode to zigbee for subsequent processing
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigbee_whole_image.bin}"
     elif [ "$mode" = "blz" ]; then
+        # Legacy alias for zigbee
         port="/dev/ttyAML3"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/blz_whole_img.bin}"
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigbee_whole_image.bin}"
         mode="zigbee"  # Set mode to zigbee for subsequent processing
     elif [ "$mode" = "thread" ]; then
         port="/dev/ttyAML6"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/thread_whole_img.bin}"
+        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/thread_whole_image.bin}"
     else
-        echo "Invalid mode: $mode. Use 'zigbee', 'zigate', 'blz' or 'thread'."
+        echo "Invalid mode: $mode. Use 'zigbee' (or legacy 'blz') or 'thread'."
         exit 1
     fi
 
