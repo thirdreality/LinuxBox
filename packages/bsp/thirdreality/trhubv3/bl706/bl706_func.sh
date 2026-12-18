@@ -1,157 +1,145 @@
 #!/bin/sh
-# refer to pinctrl-meson-axg.c
+# HubV3 / HubV3B / HubV3L. The periphs bank has different numbers on the two kernels.
+BL706_DIR=${BL706_DIR:-/usr/lib/firmware/bl706}
+BFLB_IOT_DIR=$BL706_DIR/bflb_iot
+BFLB_TOOL=${BFLB_TOOL:-$BFLB_IOT_DIR/core/bflb_iot_tool.py}
+PYTHON=${PYTHON:-python3}
+export PYTHONWARNINGS='ignore::SyntaxWarning'
+export PYTHONDONTWRITEBYTECODE=1
+if [ -f /etc/armbian-release ]; then
+    GPIOCHIP=gpiochip0
+else
+    GPIOCHIP=gpiochip1
+fi
 
-reset_module()
-{
-    if [ "$1" = "zigbee" ]; then
-        # Zigbee reset: DB_RSTN1/GPIOZ_1
-        gpioset 0 1=0
-        sleep 0.1
-        gpioset 0 1=1
-    elif [ "$1" = "thread" ]; then
-        # Thread reset: DB_RSTN2/GPIOA_1
-        gpioset 0 27=0
-        sleep 0.1
-        gpioset 0 27=1
-    else
-        echo "Invalid mode: $1. Use 'zigbee' or 'thread'."
-        exit 1
-    fi
+pins_for() {
+    case "$1" in
+        zigbee|blz) RST_LINE=1;  ISP_LINE=3;  PORT=/dev/ttyAML3 ;;
+        thread)     RST_LINE=27; ISP_LINE=29; PORT=/dev/ttyAML6 ;;
+        *) echo "Invalid mode: $1. Use zigbee, blz or thread." >&2; return 1 ;;
+    esac
+}
+
+reset_module() {
+    pins_for "$1" || return 1
+    gpioset "$GPIOCHIP" "$RST_LINE=0" || return 1
+    sleep 0.1
+    gpioset "$GPIOCHIP" "$RST_LINE=1" || return 1
     sleep 0.1
 }
 
-enter_isp_mode()
-{
-    if [ "$1" = "zigbee" ]; then
-        # Zigbee boot: DB_BOOT1/GPIOZ_3
-        gpioset 0 3=1
-        sleep 0.1
+enter_isp_mode() {
+    pins_for "$1" || return 1
+    gpioset "$GPIOCHIP" "$ISP_LINE=1" || return 1
+    sleep 0.1
+    reset_module "$1" || return 1
+    disable_isp "$1"
+}
 
-        reset_module "zigbee"
-
-        gpioset 0 3=0
-    elif [ "$1" = "thread" ]; then
-        # Thread boot: DB_BOOT2/GPIOA_3
-        gpioset 0 29=1
-        sleep 0.1
-
-        reset_module "thread"
-
-        gpioset 0 29=0
-    else
-        echo "Invalid mode: $1. Use 'zigbee' or 'thread'."
-        exit 1
-    fi
-
+disable_isp() {
+    pins_for "$1" || return 1
+    gpioset "$GPIOCHIP" "$ISP_LINE=0" || return 1
     sleep 0.1
 }
 
-disable_isp()
-{
-    if [ "$1" = "zigbee" ]; then
-        # Zigbee boot: DB_BOOT1/GPIOZ_3
-        gpioset 0 3=0
-    elif [ "$1" = "thread" ]; then
-        # Thread boot: DB_BOOT2/GPIOA_3
-        gpioset 0 29=0
-    fi
-    sleep 0.1
+bl706_install_deps() {
+    [ -f /etc/armbian-release ] || { echo 'Buildroot requires a preinstalled flashing environment.' >&2; return 1; }
+    "$PYTHON" -m pip install --break-system-packages pylink-square==0.5.0 pyserial==3.5 \
+        ecdsa==0.15 portalocker==2.0.0 pycryptodome==3.9.8 bflb-crypto-plus==1.0 pycklink==0.1.1
 }
 
-bflb_pip_install_dependence()
-{
-    #apt-get install python3-dev -y
-    pip install pylink-square==0.5.0 --break-system-packages
-    pip install pyserial==3.5 --break-system-packages
-    pip install ecdsa==0.15 --break-system-packages
-    pip install portalocker==2.0.0 --break-system-packages
-    pip install pycryptodome==3.9.8 --break-system-packages
-    pip install bflb-crypto-plus==1.0 --break-system-packages
-    pip install pycklink==0.1.1 --break-system-packages
+# The loader generates files under chips/bl702 and log. Use a temporary copy
+# when the preinstalled tool resides on a read-only Buildroot filesystem.
+BL706_WORK=
+bl706_prepare_tool() {
+    if [ ! -f "$BFLB_TOOL" ] && [ -f /etc/armbian-release ]; then
+        [ -r "$BL706_DIR/bflb_iot.tar.gz" ] || { echo 'Missing bflb_iot.tar.gz' >&2; return 1; }
+        "$PYTHON" -c 'import serial, Crypto, ecdsa, portalocker, pylink, cklink' 2>/dev/null || bl706_install_deps || return 1
+        tar -xzf "$BL706_DIR/bflb_iot.tar.gz" -C "$BL706_DIR" || return 1
+    fi
+    [ -r "$BFLB_TOOL" ] || { echo "Missing preinstalled tool: $BFLB_TOOL" >&2; return 1; }
+    [ "$BFLB_TOOL" = "$BFLB_IOT_DIR/core/bflb_iot_tool.py" ] || return 0
+    awk -F '"' '/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*"/ {
+        split($2,v,"[.]"); ok=(v[1]+0>1 || (v[1]+0==1 && (v[2]+0>8 || (v[2]+0==8 && v[3]+0>=6)))); exit
+    } END {exit !ok}' "$BFLB_IOT_DIR/config.py" || { echo 'Bouffalo tool 1.8.6 or newer required' >&2; return 1; }
+    if [ ! -w "$BFLB_IOT_DIR/chips/bl702/img_create_iot" ] || [ ! -w "$BFLB_IOT_DIR/chips/bl702/eflash_loader" ]; then
+        BL706_WORK=$(mktemp -d /tmp/bl706-tool.XXXXXX) || return 1
+        cp -R "$BFLB_IOT_DIR" "$BL706_WORK/bflb_iot" || return 1
+        BFLB_TOOL=$BL706_WORK/bflb_iot/core/bflb_iot_tool.py
+    fi
 }
 
-flash_firmware()
-{
-    mode=$1
-    image_path=$2
-
-    if [ "$mode" = "zigbee" ]; then
-        port="/dev/ttyAML3"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigbee_whole_image.bin}"
-    elif [ "$mode" = "blz" ]; then
-        # Legacy alias for zigbee
-        port="/dev/ttyAML3"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/zigbee_whole_image.bin}"
-        mode="zigbee"  # Set mode to zigbee for subsequent processing
-    elif [ "$mode" = "thread" ]; then
-        port="/dev/ttyAML6"
-        firmware="${image_path:-/usr/lib/firmware/bl706/partition_images/thread_whole_image.bin}"
-    else
-        echo "Invalid mode: $mode. Use 'zigbee' (or legacy 'blz') or 'thread'."
-        exit 1
-    fi
-
-    if [ ! -f "$firmware" ]; then
-        echo "Firmware not found: $firmware"
-        exit 1
-    fi
-
-    if [ ! -d "/usr/lib/firmware/bl706/bflb_iot" ]; then
-        bflb_pip_install_dependence
-        tar -zxvf /lib/firmware/bl706/bflb_iot.tar.gz -C /lib/firmware/bl706/
-    fi
-
-    enter_isp_mode $mode
-
-    echo "Burning Image, mode: $mode. port: $port . firmware: $firmware"
-    python3 /usr/lib/firmware/bl706/bflb_iot/core/bflb_iot_tool.py --chipname=bl702 --port=$port --baudrate=921600 --addr=0x0 --firmware="$firmware" --single
-
-    if [ $? -eq 0 ]; then
-        echo "Burn successfully"
-    else
-        echo "Burning failed, try again"
-        bflb_pip_install_dependence
-        python3 /usr/lib/firmware/bl706/bflb_iot/core/bflb_iot_tool.py --chipname=bl702 --port=$port --baudrate=921600 --addr=0x0 --firmware="$firmware" --single
-    fi
-
-    disable_isp $mode
+bl706_cleanup_tool() {
+    if [ -n "$BL706_WORK" ]; then rm -rf "$BL706_WORK"; BL706_WORK=; fi
 }
 
-# When sourced by bl706_upgrade.sh, only load the GPIO helpers above.
-[ -n "$BL706_LIB_ONLY" ] && return 0
+# The loader can return zero on a failed burn. Require its verify and SHA records.
+bl706_flash_ok() {
+    [ "$1" -eq 0 ] || return 1
+    tr '\r' '\n' < "$2" > "$2.txt" || return 1
+    awk '/\[All Success\]/ {done=1} /Verify success/ {verified=1}
+        /Sha caled by host:/ {host[$NF]=1}
+        /Sha caled by dev:/ {dev[$NF]=1; seen=1}
+        END {
+            if (!done || !verified || !seen) exit 1
+            for (hash in dev) if (length(hash)!=64 || hash !~ /^[[:xdigit:]]+$/ || !(hash in host)) exit 1
+        }' "$2.txt"
+}
 
-case "$1" in
-    start)
-    mode=${2:-zigbee}  # default to zigbee if no second argument
-    echo "BL706: start $mode ..."
-    disable_isp $mode # Default to zigbee if mode not specified
-    reset_module $mode
-    ;;
+# bl706_upgrade.sh sources the helpers without dispatching its own arguments here.
+[ "${BL706_LIB_ONLY:-}" = 1 ] && return 0
 
-    restart)
-    mode=${2:-zigbee}  # default to zigbee if no second argument
-    echo "BL706: restart $mode ..."
-    disable_isp $mode # Default to zigbee if mode not specified
-    reset_module $mode
-    ;;
+finish_flash() {
+    result=$?
+    trap - EXIT INT TERM HUP
+    if [ "$in_isp" = 1 ]; then
+        disable_isp "$mode" || result=1
+        reset_module "$mode" || result=1
+    fi
+    bl706_cleanup_tool
+    rm -f "$burn_log" "$burn_log.txt"
+    exit "$result"
+}
 
+flash_firmware() {
+    image_dir=${BL706_PARTITION_DIR:-$BL706_DIR/partition_images}
+    firmware=${2:-$image_dir/${1}_whole_img.bin}
+    if [ ! -f "$firmware" ] || [ ! -r "$firmware" ] || [ ! -s "$firmware" ]; then
+        echo "Missing, unreadable or empty image: $firmware" >&2
+        return 1
+    fi
+    lock=${BL706_LOCK:-/run/hubv3-supervisor/bl706.lock}
+    mkdir -p "$(dirname "$lock")" || return 1
+    exec 9>"$lock" || return 1
+    flock -n 9 || { echo 'BL706 flash busy' >&2; return 1; }
+    burn_log=$(mktemp /tmp/bl706-flash.XXXXXX) || return 1
+    in_isp=0
+    trap finish_flash EXIT
+    trap 'exit 143' INT TERM HUP
+    bl706_prepare_tool || return 1
+    echo "Burning $1 on $PORT from $firmware"
+    for attempt in 1 2; do
+        in_isp=1
+        enter_isp_mode "$1" || return 1
+        "$PYTHON" "$BFLB_TOOL" --chipname=bl702 --port="$PORT" --baudrate=921600 \
+            --addr=0x0 --firmware="$firmware" --single >"$burn_log" 2>&1
+        tool_rc=$?
+        cat "$burn_log"
+        bl706_flash_ok "$tool_rc" "$burn_log" && return 0
+        echo "Burn attempt $attempt failed" >&2
+    done
+    return 1
+}
+
+mode=${2:-zigbee}
+[ "$mode" != blz ] || mode=zigbee
+case "${1:-}" in
+    start|restart)
+        disable_isp "$mode" && reset_module "$mode"
+        ;;
     flash)
-    mode=${2:-zigbee}  # [zigbee|thread]: default to zigbee if no second argument
-    image_path=${3:-}  # optional image file path; empty uses the partition_images default
-    echo "BL706: flash $mode (image: ${image_path:-default}) ..."
-    flash_firmware "$mode" "$image_path"
-    disable_isp "$mode"
-    reset_module "$mode"
-    ;;
-
-    install)
-    echo "BL706: bflb_pip_install_dependence..."
-    bflb_pip_install_dependence
-    ;;
-
-    *)
-    echo "Usage: $0 {start [zigbee|thread]|restart [zigbee|thread]|flash [zigbee|thread] [image_path]|install}"
-    exit 1
-    ;;
+        pins_for "$mode" && flash_firmware "$mode" "${3:-}"
+        ;;
+    install) bl706_install_deps ;;
+    *) echo "Usage: $0 {start|restart|flash} [zigbee|blz|thread] [image_path] | install" >&2; exit 1 ;;
 esac
-

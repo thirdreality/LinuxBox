@@ -1050,7 +1050,7 @@ install_gm3server_debs() {
         return 0
     fi
 
-    install_deb_if_needed "$gm3server_deb_file" "gm3server"
+    install_deb_if_needed "$gm3server_deb_file" "thirdreality-gm3server"
     apt-get install -f > /dev/null || true
 
     return 0

@@ -1,16 +1,14 @@
 [Unit]
 Description=Hubv3 Factory-reset
-After=network.target
+# 只允许被手动 start(由 supervisor 触发)。不要加 [Install] 段:一旦被 enable,
+# 设备会在每次开机时都执行恢复出厂设置。
 
 [Service]
 Type=oneshot
 ExecStart=/lib/armbian/factory-reset.sh
 RemainAfterExit=true
-TimeoutStartSec=180
+# 多次 apt purge + autoremove 在 eMMC 上可能远超 3 分钟;超时被杀会停在半重置状态
+# (不重启、apt 定时服务保持 mask、包删一半)。
+TimeoutStartSec=15min
 StandardOutput=journal
 StandardError=journal
-
-
-[Install]
-WantedBy=multi-user.target
-
