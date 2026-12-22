@@ -3,40 +3,45 @@
 # bl706_upgrade.sh - BL706/BL702 sub-board firmware upgrade (Zigbee / Thread)
 #
 # Usage:
-#   bl706_upgrade.sh fetch    <zigbee|thread> <path|file://..|https://..> [sha256]
+#   bl706_upgrade.sh fetch    <zigbee|thread> <path|file://..|https://..> [md5]
 #   bl706_upgrade.sh flash    <zigbee|thread> [image]
-#   bl706_upgrade.sh upgrade  <zigbee|thread> <path|file://..|https://..> [sha256]
+#   bl706_upgrade.sh upgrade  <zigbee|thread> <path|file://..|https://..> [md5]
 #   bl706_upgrade.sh commit   <zigbee|thread> <image>
-#   bl706_upgrade.sh rollback <zigbee|thread>
+#   bl706_upgrade.sh flash-local <zigbee|thread>
 #   bl706_upgrade.sh doctor
 #
 #   fetch    download/copy the image, verify it, put it in the staging area
 #            (does not touch the chip, does not stop services, can be aborted)
 #   flash    flash the staged image, or the image given as the second argument
-#            (takes the serial port, resets the chip); extracts bflb_iot.tar.gz
-#            first if the tool bundle is missing (factory reset removes it)
+#            using the preinstalled Buildroot tool bundle
 #   upgrade  fetch + flash in one go (command line / production / field service)
-#   commit   copy a verified image to partition_images/lastest_*.bin; call this
-#            only after the firmware has booted and answered a version request
-#   rollback flash partition_images/lastest_*.bin (or the factory image) back
+#   commit   save the image as $GOOD_DIR/lastest_*.bin after the loader verifies
+#            the write (the read-only factory directory is never written)
+#   flash-local flash the last known good image ($GOOD_DIR/lastest_*), or the
+#            factory image when there is none
 #   doctor   check the runtime environment (commands, python deps, directory permissions)
 #
-# Relation to the original script:
-#   This script sources bl706_func.sh and only borrows the GPIO helpers
-#   (reset_module / enter_isp_mode / disable_isp); pin numbers stay maintained
-#   in the original script. The original script needs one line before the final
-#   `case "$1" in` (factory behavior unchanged):
-#       [ -n "$BL706_LIB_ONLY" ] && return 0
+# bl706_func.sh supplies GPIO control, tool setup and burn verification.
 #
 # Rollback:
 #   A failed flash is rolled back only when it got as far as erasing the chip;
 #   before that the old firmware is still intact and nothing is touched.
-#   Rollback order: $PARTITION_DIR/lastest_{zigbee,thread}_whole_img.bin, then
-#   the factory image (zigbee_whole_img.bin / thread_whole_img.bin), then give up.
+#   Rollback order (flash-local uses the same order):
+#     1. $GOOD_DIR/lastest_{zigbee,thread}_whole_img.bin
+#        (zigbee also accepts the older lastest_blz_whole_img.bin)
+#     2. $PARTITION_DIR/{zigbee,thread}_whole_img.bin, the factory image
+#     3. give up
 #
-#   lastest_* is written by "commit", which the supervisor calls only after the
-#   version readback succeeds. A flash that verifies but does not boot must not
-#   overwrite the last known good image.
+# Directories:
+#   $PARTITION_DIR  factory images; read-only (squashfs + dm-verity on Buildroot),
+#                   shipped and updated with the system image
+#   $GOOD_DIR       last known good images; writable. On Buildroot it is the
+#                   mount of /data/bl706/lastest_partition_images, so a factory
+#                   reset of /data leaves it empty and rollback falls back to
+#                   the factory image
+#
+#   The target selects the physical port and recovery file. Firmware protocol
+#   and version are not inferred from the image or the target name.
 #
 # Exit codes:
 #   0   success
@@ -56,7 +61,6 @@
 #                      verifying_flash rolling_back done
 #   PROGRESS: <0-100>  write progress percentage
 #   STAGED: <path>     image is in the staging area
-#   VARIANT: <zigbee|thread>  detected firmware variant (supervisor updates host config)
 #   INFO: / WARN: / ERROR: / HINT:  other messages
 #
 # Environment variables (all have defaults):
@@ -68,17 +72,15 @@
 #   BL706_SERVICES_THREAD  default "systemd:otbr-agent"
 #                          format "type:name", type = systemd | docker
 #   BL706_ALLOW_HTTP       1=allow plain http downloads (default: https only)
-#   BL706_SKIP_CHIP_CHECK  1=skip the "image looks like the right chip" check
+#   BL706_GOOD_DIR         writable location for the last successful images
+#                          (default $BL706_DIR/lastest_partition_images)
+#   BL706_PARTITION_DIR    read-only factory images (default $BL706_DIR/partition_images)
 #   BL706_FLASH_TIMEOUT    per-attempt flash timeout in seconds (default 120)
 #   BL706_STAGE_NAME       staged file name; default <chip>.staged.bin. The
 #                          supervisor sets it to the original OTA file name
 #                          (for example thread_whole_img_20261126.bin).
 #   BL706_DIR / BL706_FUNC / BL706_STAGE / BL706_LOGDIR / BL706_LOCK / BFLB_TOOL / PYTHON
 #
-# Note: the Bouffalo tool writes to $BL706_DIR/bflb_iot/chips/bl702/{img_create_iot,eflash_loader};
-#       on a read-only rootfs point these at a writable location (e.g. /var/lib/bl706).
-#       doctor checks the write permissions.
-
 # ---------------------------------------------------------------- configuration
 BL706_DIR=${BL706_DIR:-/usr/lib/firmware/bl706}
 BL706_FUNC=${BL706_FUNC:-$BL706_DIR/bl706_func.sh}
@@ -86,28 +88,26 @@ BFLB_TOOL=${BFLB_TOOL:-$BL706_DIR/bflb_iot/core/bflb_iot_tool.py}
 PYTHON=${PYTHON:-python3}
 STAGE=${BL706_STAGE:-/var/lib/bl706}
 LOGDIR=${BL706_LOGDIR:-/var/log/bl706}
-LOCK=${BL706_LOCK:-/run/bl706-flash.lock}
-# Factory images and the last known good copy live here. A successful flash
-# updates lastest_{zigbee,thread}_whole_img.bin; rollback reads it first.
+LOCK=${BL706_LOCK:-/run/hubv3-supervisor/bl706.lock}
+# Factory images: read-only, never written by this script.
 PARTITION_DIR=${BL706_PARTITION_DIR:-$BL706_DIR/partition_images}
+# Last known good images: the only place this script saves a firmware image.
+GOOD_DIR=${BL706_GOOD_DIR:-$BL706_DIR/lastest_partition_images}
 
-# Current 1m whole-flash images (zigbee / thread) are all this size.
-SIZE_1M=1046642
 BAUDRATE=921600
 FLASH_TIMEOUT=${BL706_FLASH_TIMEOUT:-120}
 MANAGE_SERVICES=${BL706_MANAGE_SERVICES:-1}
 ALLOW_HTTP=${BL706_ALLOW_HTTP:-0}
-SKIP_CHIP_CHECK=${BL706_SKIP_CHIP_CHECK:-0}
 LOG_KEEP_DAYS=30
 
 # ---------------------------------------------------------------- common
 usage() {
     cat <<EOF
-Usage: $0 fetch    <zigbee|thread> <path|file://..|https://..> [sha256]
+Usage: $0 fetch    <zigbee|thread> <path|file://..|https://..> [md5]
        $0 flash    <zigbee|thread> [image]
-       $0 upgrade  <zigbee|thread> <path|file://..|https://..> [sha256]
+       $0 upgrade  <zigbee|thread> <path|file://..|https://..> [md5]
        $0 commit   <zigbee|thread> <image>
-       $0 rollback <zigbee|thread>
+       $0 flash-local <zigbee|thread>
        $0 doctor
 EOF
 }
@@ -135,44 +135,29 @@ staged_path() {
     echo "$STAGE/$_n"
 }
 
-# ---------------------------------------------------------------- image family
-# zigbee / thread images share the same hardware but must never be mixed.
-# The family decides the factory fallback name and the last-known-good name.
-image_family() {   # $1=chip $2=image
+# Keep the established lastest_blz name readable, but write the SDK's
+# lastest_zigbee_whole_img.bin so both sides agree on the backup.
+recovery_file_tag() {
     case "$1" in
+        zigbee) echo zigbee ;;
         thread) echo thread ;;
-        *)      echo zigbee ;;
+        *) return 1 ;;
     esac
 }
 
-# Last known good image for a family: the copy saved after the previous
-# successful flash, else the factory image. Returns 1 when neither exists.
-rollback_candidates() {   # $1=chip; prints candidates, best first
-    case "$1" in
-        thread)
-            echo "$PARTITION_DIR/lastest_thread_whole_img.bin"
-            echo "$PARTITION_DIR/thread_whole_img.bin"
-            ;;
-        *)
-            echo "$PARTITION_DIR/lastest_zigbee_whole_img.bin"
-            echo "$PARTITION_DIR/zigbee_whole_img.bin"
-            ;;
-    esac
+rollback_candidates() {
+    _fam=$(recovery_file_tag "$1") || return 1
+    echo "$GOOD_DIR/lastest_${_fam}_whole_img.bin"
+    if [ "$_fam" = zigbee ]; then
+        # Backups written by older supervisor versions.
+        echo "$GOOD_DIR/lastest_blz_whole_img.bin"
+    fi
+    echo "$PARTITION_DIR/${1}_whole_img.bin"
 }
 
 rollback_image_for() {   # $1=chip; prints the first usable candidate
     for _c in $(rollback_candidates "$1"); do
-        [ -f "$_c" ] || continue
-        # A damaged or wrong-chip lastest_* must fall through to the factory
-        # image instead of aborting the rollback.
-        verify_image "$_c" >/dev/null 2>&1 || {
-            echo "WARN: unusable rollback image (bad size): $_c" >&2
-            continue
-        }
-        image_matches_chip "$_c" "$1" >/dev/null 2>&1 || {
-            echo "WARN: unusable rollback image (wrong chip): $_c" >&2
-            continue
-        }
+        image_available "$_c" || continue
         echo "$_c"
         return 0
     done
@@ -181,10 +166,30 @@ rollback_image_for() {   # $1=chip; prints the first usable candidate
 
 # Remember the image that is now running, so the next failed upgrade can go
 # back to it. The copy is atomic (write to .part, then rename).
+# GOOD_DIR is a mount of /data on Buildroot and is there before the first commit.
+# Armbian ships nothing there, so it is created on first use. An existing
+# directory is never touched (no chmod or chown): it may be a mount point.
+ensure_good_dir() {
+    if [ ! -d "$GOOD_DIR" ]; then
+        # The mode must not depend on the caller's umask.
+        (umask 022; mkdir -p "$GOOD_DIR") 2>/dev/null || {
+            echo "ERROR: cannot create $GOOD_DIR (read-only filesystem?)"
+            return 1
+        }
+        echo "INFO: created $GOOD_DIR"
+    fi
+    # Buildroot without /data mounted: the mount point is there, on the
+    # read-only system partition.
+    if [ ! -w "$GOOD_DIR" ]; then
+        echo "ERROR: $GOOD_DIR is not writable (read-only filesystem: is /data mounted?)"
+        return 1
+    fi
+}
+
 commit_good_image() {   # $1=chip $2=image
-    _fam=$(image_family "$1" "$2")
-    _dst="$PARTITION_DIR/lastest_${_fam}_whole_img.bin"
-    [ -d "$PARTITION_DIR" ] || return 0
+    _fam=$(recovery_file_tag "$1") || return 1
+    _dst="$GOOD_DIR/lastest_${_fam}_whole_img.bin"
+    ensure_good_dir || return 1
     if command -v cmp >/dev/null 2>&1 && cmp -s "$2" "$_dst"; then
         return 0
     fi
@@ -195,47 +200,29 @@ commit_good_image() {   # $1=chip $2=image
         return 0
     fi
     rm -f "$_tmp"
-    echo "WARN: cannot save last known good image to $_dst"
-    return 0
+    echo "ERROR: cannot save last known good image to $_dst"
+    return 1
 }
 
 LOCKED=0
 acquire_lock() {
     [ "$LOCKED" = 1 ] && return 0
     need flock
+    mkdir -p "$(dirname "$LOCK")" || exit 7
     exec 9>"$LOCK" || { echo "ERROR: cannot open lock file $LOCK"; exit 7; }
     flock -n 9 || { echo "ERROR: another upgrade is running"; exit 3; }
     LOCKED=1
 }
 
-# The tool bundle is a directory extracted from bflb_iot.tar.gz. Factory reset
-# may delete it, so flash must be able to restore it on demand.
-ensure_tool() {
-    [ -f "$BFLB_TOOL" ] && return 0
-    _t="$BL706_DIR/bflb_iot.tar.gz"
-    [ -f "$_t" ] || _t="/lib/firmware/bl706/bflb_iot.tar.gz"
-    [ -f "$_t" ] || {
-        echo "ERROR: bflb tool missing and no tarball at $BL706_DIR/bflb_iot.tar.gz"
-        return 1
-    }
-    echo "INFO: extracting $_t"
-    tar -xzf "$_t" -C "$BL706_DIR" || {
-        echo "ERROR: cannot extract $_t"
-        return 1
-    }
-    [ -f "$BFLB_TOOL" ] || {
-        echo "ERROR: bflb tool still missing after extracting $_t"
-        return 1
-    }
-    return 0
-}
-
-load_lib() {   # borrow the GPIO helpers from the original script
+load_lib() {
     [ -f "$BL706_FUNC" ] || { echo "ERROR: $BL706_FUNC not found"; exit 7; }
     grep -q 'BL706_LIB_ONLY' "$BL706_FUNC" \
         || { echo "ERROR: $BL706_FUNC has no BL706_LIB_ONLY guard (see header of this script)"; exit 7; }
     BL706_LIB_ONLY=1
     . "$BL706_FUNC"
+    for helper in bl706_prepare_tool bl706_cleanup_tool bl706_flash_ok; do
+        command -v "$helper" >/dev/null || { echo "ERROR: $BL706_FUNC lacks $helper"; exit 7; }
+    done
 }
 
 # ---------------------------------------------------------------- service management
@@ -323,55 +310,27 @@ fetch_image() {   # $1=source $2=dest
     esac
 }
 
-verify_image() {   # $1=file $2=sha256 (optional)
-    _sz=$(wc -c < "$1")
-    [ "$_sz" -eq "$SIZE_1M" ] || { echo "ERROR: bad image size $_sz, expected $SIZE_1M"; return 1; }
-    if [ -n "$2" ]; then
-        [ "${#2}" -eq 64 ] || { echo "ERROR: sha256 must be 64 hex characters"; return 1; }
-        _want=$(echo "$2" | tr 'A-F' 'a-f')
-        _got=$(sha256sum "$1" | awk '{print $1}')
-        [ "$_got" = "$_want" ] || { echo "ERROR: sha256 mismatch (got $_got)"; return 1; }
-    fi
-    echo "INFO: image ok, size=$_sz"
+image_available() {
+    [ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ]
 }
 
-# Prevent flashing an image for chip A into chip B (same hardware; the ROM won't stop it).
-# Only the Thread image is identified, by its OpenThread string; anything else is
-# treated as Zigbee. Deliberately loose: a future firmware that renames an
-# internal symbol must not be rejected.
-detect_variant() {   # $1=file $2=chip; returns 1 if it cannot be identified
-    case "$2" in
-        thread)
-            grep -a -q 'OpenThread/' "$1" && echo thread
-            ;;
-        zigbee)
-            grep -a -q 'OpenThread/' "$1" && return 1
-            echo zigbee
-            ;;
-        *)
-            return 1
-            ;;
-    esac
+# The release manifest publishes no checksum, so the caller supplies an MD5
+# when it has one. Without a digest only readability is checked.
+check_download() {
+    image_available "$1" || { echo "ERROR: missing, unreadable or empty download"; return 1; }
+    [ -n "$2" ] || return 0
+    [ "${#2}" -eq 32 ] || { echo "ERROR: md5 must be 32 hex characters"; return 1; }
+    _want=$(echo "$2" | tr 'A-F' 'a-f')
+    case "$_want" in *[!0-9a-f]*) echo "ERROR: md5 is not hexadecimal"; return 1 ;; esac
+    _got=$(md5sum "$1" | awk '{print $1}')
+    [ "$_got" = "$_want" ] || { echo "ERROR: md5 mismatch (got $_got)"; return 1; }
 }
 
-image_matches_chip() {   # $1=file $2=chip
-    [ "$SKIP_CHIP_CHECK" = 1 ] && return 0
-    if ! detect_variant "$1" "$2" >/dev/null; then
-        case "$2" in
-            zigbee) echo "ERROR: image does not look like a zigbee firmware (set BL706_SKIP_CHIP_CHECK=1 to bypass)" ;;
-            thread) echo "ERROR: image does not look like a thread firmware (set BL706_SKIP_CHIP_CHECK=1 to bypass)" ;;
-            *)      echo "ERROR: unknown chip '$2'" ;;
-        esac
-        return 1
-    fi
-    return 0
-}
-
-fetch_stage() {   # $1=chip $2=source $3=sha256 (optional)
+fetch_stage() {   # $1=chip $2=source $3=md5 (optional)
     chip=$1; src=$2; sha=$3
     port_of "$chip" >/dev/null || { echo "ERROR: bad chip '$chip' (use zigbee|thread)"; return 2; }
     [ -n "$src" ] || { echo "ERROR: no source given"; return 2; }
-    need curl sha256sum awk tr grep
+    [ -z "$sha" ] || need md5sum awk tr
 
     part="$STAGE/$chip.part.$$"
     trap 'rm -f "$part"' EXIT
@@ -384,10 +343,9 @@ fetch_stage() {   # $1=chip $2=source $3=sha256 (optional)
         rc=4
     else
         echo "STATE: verifying"
-        if verify_image "$part" "$sha" && image_matches_chip "$part" "$chip"; then
+        if check_download "$part" "$sha"; then
             if mv -f "$part" "$(staged_path "$chip")"; then
                 echo "STAGED: $(staged_path "$chip")"
-                variant=$(detect_variant "$(staged_path "$chip")" "$chip") && echo "VARIANT: $variant"
             else
                 echo "ERROR: cannot move image into $STAGE"; rc=7
             fi
@@ -405,10 +363,9 @@ TOOL_PID=""
 
 run_tool() {   # $1=port $2=image $3=logfile; returns the tool (or timeout) exit code
     : >"$3"
-    "$PYTHON" -u "$BFLB_TOOL" --chipname=bl702 --port="$1" \
+    timeout "$FLASH_TIMEOUT" "$PYTHON" -u "$BFLB_TOOL" --chipname=bl702 --port="$1" \
         --baudrate="$BAUDRATE" --addr=0x0 --firmware="$2" --single >"$3" 2>&1 &
     TOOL_PID=$!
-    _start=$(date +%s)
     last=""; st_erase=0; st_write=0; st_verify=0
     while kill -0 "$TOOL_PID" 2>/dev/null; do
         if [ $st_erase = 0 ] && grep -q 'Erase flash from' "$3"; then
@@ -422,13 +379,6 @@ run_tool() {   # $1=port $2=image $3=logfile; returns the tool (or timeout) exit
         if [ $st_verify = 0 ] && grep -q 'xip mode Verify' "$3"; then
             st_verify=1; echo "STATE: verifying_flash"
         fi
-        if [ $(($(date +%s) - _start)) -ge "$FLASH_TIMEOUT" ]; then
-            echo "ERROR: flash timed out after ${FLASH_TIMEOUT}s"
-            kill "$TOOL_PID" 2>/dev/null
-            wait "$TOOL_PID" 2>/dev/null
-            TOOL_PID=""
-            return 124
-        fi
         sleep 1
     done
     wait "$TOOL_PID"; _rc=$?
@@ -436,21 +386,6 @@ run_tool() {   # $1=port $2=image $3=logfile; returns the tool (or timeout) exit
     p=$(tr '\r' '\n' <"$3" | grep -o '"progress":[0-9]*' | tail -1 | cut -d: -f2)
     if [ -n "$p" ] && [ "$p" != "$last" ]; then echo "PROGRESS: $p"; fi
     return $_rc
-}
-
-# Success criteria (matches eflash_loader_v2.4.7 output; re-check if the tool version changes):
-#   exit code 0 + "[All Success]" + "Verify success" + host/device SHA256 match
-# Note: the leading "Not ack OK" in the log is a normal handshake retry, not a failure.
-flash_ok() {   # $1=rc $2=logfile
-    [ "$1" -eq 0 ] || return 1
-    tr '\r' '\n' <"$2" >"$2.txt"
-    grep -q '\[All Success\]' "$2.txt" || return 1
-    grep -q 'Verify success'  "$2.txt" || return 1
-    _h=$(grep -o 'Sha caled by host: [0-9a-f]*' "$2.txt" | awk '{print $NF}')
-    _d=$(grep -o 'Sha caled by dev: [0-9a-f]*'  "$2.txt" | awk '{print $NF}')
-    [ -n "$_h" ] && [ -n "$_d" ] || return 1
-    # Every device-side SHA must appear in the host-side SHA list
-    for x in $_d; do echo "$_h" | grep -q "$x" || return 1; done
 }
 
 # True when the log shows the chip was erased. Only then can a failed flash
@@ -474,6 +409,7 @@ cleanup() {
         sleep 1
     fi
     start_services
+    bl706_cleanup_tool
     # Keep the image where it is. OTA images live in the supervisor's
     # bl706-ota directory under their original names; the factory image in
     # partition_images/ is the recovery baseline and must never be moved.
@@ -494,12 +430,12 @@ do_flash() {   # $1=image $2=log base name [$3=phase, default flashing]
         # to parse "flashing attempt=N".
         echo "STATE: $_phase"
         echo "INFO: flash attempt $_n"
-        enter_isp_mode "$chip"
+        enter_isp_mode "$chip" || { echo "ERROR: cannot enter ISP mode"; return 1; }
         run_tool "$port" "$1" "$2.try$_n.log"
         _rc=$?
         FLASH_LAST_LOG="$2.try$_n.log"
         log_erased "$FLASH_LAST_LOG" && FLASH_ERASED=1
-        flash_ok "$_rc" "$FLASH_LAST_LOG" && return 0
+        bl706_flash_ok "$_rc" "$FLASH_LAST_LOG" && return 0
         echo "WARN: attempt $_n failed (rc=$_rc), log: $FLASH_LAST_LOG"
         [ "$_n" -ge 3 ] && return 1
     done
@@ -507,18 +443,11 @@ do_flash() {   # $1=image $2=log base name [$3=phase, default flashing]
 
 # Re-flash the last known good image after a failed upgrade. Only called when
 # the chip was erased; the old firmware cannot be assumed to be intact.
-# Each candidate is validated first; a damaged lastest_* falls through to the
-# factory image instead of aborting the rollback.
+# Ignore missing, empty or unreadable files. Try the next candidate on write failure.
 rollback_flash() {   # $1=chip
     _tried=""
     for _rb in $(rollback_candidates "$1"); do
-        [ -f "$_rb" ] || continue
-        if ! verify_image "$_rb" >/dev/null 2>&1 ||
-           ! image_matches_chip "$_rb" "$1" >/dev/null 2>&1; then
-            echo "WARN: skipping unusable rollback image: $_rb"
-            _tried="$_tried $_rb"
-            continue
-        fi
+        image_available "$_rb" || continue
         echo "STATE: rolling_back"
         echo "INFO: rolling back to $_rb"
         if do_flash "$_rb" "$log.rb" rolling_back; then
@@ -536,16 +465,9 @@ flash_staged() {   # $1=chip [$2=image]
     chip=$1
     img=${2:-$(staged_path "$chip")}
     port=$(port_of "$chip") || { echo "ERROR: bad chip '$chip' (use zigbee|thread)"; exit 2; }
-    need fuser gpioset grep tr cut awk "$PYTHON"
-    ensure_tool || exit 7
-    [ -f "$BFLB_TOOL" ] || { echo "ERROR: bflb tool not found: $BFLB_TOOL"; exit 7; }
+    need timeout fuser gpioset grep tr cut awk tail "$PYTHON"
     mkdir -p "$LOGDIR" "$STAGE" || { echo "ERROR: cannot create $LOGDIR / $STAGE"; exit 7; }
-    [ -f "$img" ] || { echo "ERROR: no image to flash for $chip: $img"; exit 4; }
-    verify_image "$img" || exit 4
-    # Re-check even for a direct "flash" (fetch already checked, but the image
-    # could have been replaced). BL706_SKIP_CHIP_CHECK=1 bypasses this.
-    image_matches_chip "$img" "$chip" || exit 4
-    variant=$(detect_variant "$img" "$chip") && echo "INFO: variant=$variant"
+    image_available "$img" || { echo "ERROR: missing, unreadable or empty image: $img"; exit 4; }
 
     acquire_lock
 
@@ -555,6 +477,7 @@ flash_staged() {   # $1=chip [$2=image]
     trap cleanup EXIT
     trap 'exit 143' INT TERM HUP
 
+    bl706_prepare_tool || exit 7
     echo "STATE: preparing"
     stop_services "$chip" "$port" || exit 5
 
@@ -582,42 +505,36 @@ flash_staged() {   # $1=chip [$2=image]
     _cid=$(grep -o -i 'ChipID: [0-9a-f]*' "$FLASH_LAST_LOG.txt" 2>/dev/null | awk '{print $2}')
     [ -n "$_cid" ] && echo "INFO: chip_id=$_cid"
 
-    disable_isp "$chip"
-    reset_module "$chip"
+    disable_isp "$chip" && reset_module "$chip" || exit 7
     ISP=0
     sleep 1
 
-    # Do NOT commit here. The supervisor calls "commit" only after the
-    # firmware booted and answered a version request; a flash that verifies
-    # but does not boot must not replace lastest_*.
     echo "STATE: done"
 }
 
-# Copy a verified image to partition_images/lastest_*.bin. Called by the
-# supervisor after the post-flash version readback succeeds.
+# The supervisor requests this copy after the loader has verified the write.
 commit_image() {   # $1=chip $2=image
     chip=$1
     img=$2
     [ -n "$img" ] || { echo "ERROR: no image given"; exit 1; }
-    [ -f "$img" ] || { echo "ERROR: no such image: $img"; exit 4; }
-    verify_image "$img" || exit 4
-    image_matches_chip "$img" "$chip" || exit 4
+    image_available "$img" || { echo "ERROR: missing, unreadable or empty image: $img"; exit 4; }
     commit_good_image "$chip" "$img" || exit 7
 }
 
-# Flash the last known good image (or the factory image) without going through
-# the upgrade path. Used by "supervisor ... upgrade restore".
-rollback_staged() {   # $1=chip [$2=explicit image]
+# Flash a local image without going through the network. Used by
+# "supervisor ... flash" when no image is given; it picks the last known good
+# image, then the factory one.
+flash_local_image() {   # $1=chip [$2=explicit image]
     chip=$1
     if [ -n "$2" ]; then
         flash_staged "$chip" "$2"
         return $?
     fi
     img=$(rollback_image_for "$chip") || {
-        echo "ERROR: no rollback image (no lastest_*, no factory image)"
+        echo "ERROR: no local image (no lastest_*, no factory image)"
         exit 4
     }
-    echo "INFO: rollback image: $img"
+    echo "INFO: local image: $img"
     flash_staged "$chip" "$img"
 }
 
@@ -629,7 +546,7 @@ chk() {   # chk <description> <command...>
 
 doctor() {
     DOCTOR_BAD=0
-    for c in flock curl sha256sum awk fuser gpioset tar "$PYTHON"; do
+    for c in flock timeout curl md5sum awk fuser gpioset mktemp cp "$PYTHON"; do
         chk "command: $c" command -v "$c"
     done
     chk "bl706_func.sh exists ($BL706_FUNC)"            test -f "$BL706_FUNC"
@@ -638,37 +555,44 @@ doctor() {
         chk "bflb tool version 1.8.6"                   grep -q 'VERSION = "1.8.6"' "$BL706_DIR/bflb_iot/config.py"
         chk "bflb flash configs exist"                  test -d "$BL706_DIR/bflb_iot/utils/flash/bl702"
         chk "bflb tool runs ($BFLB_TOOL --help)"        "$PYTHON" "$BFLB_TOOL" --help
-        chk "bflb chips dir writable"                   test -w "$BL706_DIR/bflb_iot/chips/bl702"
-        chk "bflb loader dir writable"                  test -w "$BL706_DIR/bflb_iot/chips/bl702/eflash_loader"
+        chk "temporary workspace writable" test -w /tmp
+    elif [ -f /etc/armbian-release ]; then
+        chk "Armbian tool archive" test -r "$BL706_DIR/bflb_iot.tar.gz"
     else
-        chk "bflb tool not extracted yet (ensure_tool will extract on flash)" \
-            test -f "$BL706_DIR/bflb_iot.tar.gz"
+        chk "Buildroot tool preinstalled" test -r "$BFLB_TOOL"
     fi
-    # The UART path needs these; pylink and cklink are optional probes and are
-    # not installed in the HubV3 image.
-    for m in serial Crypto ecdsa portalocker; do
+    for m in serial Crypto ecdsa portalocker pylink cklink; do
         chk "python module: $m"                         "$PYTHON" -c "import $m"
     done
     chk "stage dir writable ($STAGE)"  sh -c "mkdir -p '$STAGE' && touch '$STAGE/.w' && rm -f '$STAGE/.w'"
     chk "log dir writable ($LOGDIR)"   sh -c "mkdir -p '$LOGDIR' && touch '$LOGDIR/.w' && rm -f '$LOGDIR/.w'"
+    if [ ! -d "$GOOD_DIR" ]; then _gs="missing, created by the first commit"
+    elif [ -w "$GOOD_DIR" ]; then _gs=writable
+    else _gs="read-only (is /data mounted?)"; fi
+    echo "INFO: factory images $PARTITION_DIR; last known good $GOOD_DIR ($_gs)"
     echo "INFO: python=$("$PYTHON" --version 2>&1)  manage_services=$MANAGE_SERVICES"
     [ "$DOCTOR_BAD" = 0 ] || exit 7
     echo "INFO: environment looks good"
 }
 
-# Standalone use must follow the same policy as the supervisor, even if
-# another component installed sw-versions on an Armbian system.
-require_buildroot() {
-    if [ -e /etc/armbian-release ] || [ ! -r /etc/sw-versions ] ||
+# The sub-board is present on Armbian too: same ports, same GPIO lines, same
+# firmware paths. Only the system image needs recovery + swupdate. On Buildroot
+# still require exactly one valid Hub entry in sw-versions, so a stray file
+# cannot pretend to be a Hub image.
+require_supported_platform() {
+    if [ -e /etc/armbian-release ]; then
+        return 0
+    fi
+    if [ ! -r /etc/sw-versions ] ||
        ! LC_ALL=C awk '
            { sub(/\r$/, "") }
-           $1 ~ /^hubv3[al]?$/ {
+           $1 ~ /^hubv3[bl]?$/ {
                count++
                if (NF != 2 || length($2) >= 64 || $2 !~ /^[0-9][a-zA-Z0-9._+-]*$/) bad=1
            }
            END { exit (count != 1 || bad) }
        ' /etc/sw-versions; then
-        echo "ERROR: BL706 upgrade requires Buildroot with a valid Hub entry in /etc/sw-versions"
+        echo "ERROR: BL706 upgrade requires Armbian or Buildroot with a valid Hub entry in /etc/sw-versions"
         exit 7
     fi
 }
@@ -678,7 +602,8 @@ main() {
     cmd=$1
     [ $# -gt 0 ] && shift
     case "$cmd" in
-        fetch|flash|upgrade|rollback|commit) require_buildroot ;;
+        fetch|commit) require_supported_platform ;;
+        flash|upgrade|flash-local) require_supported_platform; load_lib ;;
     esac
     case "$cmd" in
         doctor)
@@ -691,18 +616,15 @@ main() {
             exit $?
             ;;
         flash)
-            load_lib
             flash_staged "$@"
             ;;
         commit)
             commit_image "$@"
             ;;
-        rollback)
-            load_lib
-            rollback_staged "$@"
+        flash-local)
+            flash_local_image "$@"
             ;;
         upgrade)
-            load_lib
             mkdir -p "$STAGE" || { echo "ERROR: cannot create $STAGE"; exit 7; }
             acquire_lock
             fetch_stage "$@" || exit $?

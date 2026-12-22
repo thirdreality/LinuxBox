@@ -102,6 +102,7 @@ finish_flash() {
 }
 
 flash_firmware() {
+    # Factory images: read-only, only ever read here.
     image_dir=${BL706_PARTITION_DIR:-$BL706_DIR/partition_images}
     firmware=${2:-$image_dir/${1}_whole_img.bin}
     if [ ! -f "$firmware" ] || [ ! -r "$firmware" ] || [ ! -s "$firmware" ]; then
@@ -121,10 +122,22 @@ flash_firmware() {
     for attempt in 1 2; do
         in_isp=1
         enter_isp_mode "$1" || return 1
-        "$PYTHON" "$BFLB_TOOL" --chipname=bl702 --port="$PORT" --baudrate=921600 \
-            --addr=0x0 --firmware="$firmware" --single >"$burn_log" 2>&1
+        # Show the loader's output as it arrives and keep a copy for the
+        # verify/sha checks below. Redirecting the output to a file and
+        # printing it after the burn made the whole flash look hung until it
+        # finished; -u stops python from buffering when stdout is not a tty.
+        # Not a pipeline: dash has no pipefail, so the exit status would be
+        # tail's rather than the loader's.
+        : >"$burn_log"
+        "$PYTHON" -u "$BFLB_TOOL" --chipname=bl702 --port="$PORT" --baudrate=921600 \
+            --addr=0x0 --firmware="$firmware" --single >"$burn_log" 2>&1 &
+        tool_pid=$!
+        tail -f "$burn_log" &
+        tail_pid=$!
+        wait "$tool_pid"
         tool_rc=$?
-        cat "$burn_log"
+        kill "$tail_pid" 2>/dev/null
+        wait "$tail_pid" 2>/dev/null
         bl706_flash_ok "$tool_rc" "$burn_log" && return 0
         echo "Burn attempt $attempt failed" >&2
     done
