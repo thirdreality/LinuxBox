@@ -1,4 +1,5 @@
 #!/bin/sh
+# Last modified: 2026-12-23
 # HubV3 / HubV3B / HubV3L. The periphs bank has different numbers on the two kernels.
 BL706_DIR=${BL706_DIR:-/usr/lib/firmware/bl706}
 BFLB_IOT_DIR=$BL706_DIR/bflb_iot
@@ -48,25 +49,27 @@ bl706_install_deps() {
         ecdsa==0.15 portalocker==2.0.0 pycryptodome==3.9.8 bflb-crypto-plus==1.0 pycklink==0.1.1
 }
 
-# The loader generates files under chips/bl702 and log. Use a temporary copy
-# when the preinstalled tool resides on a read-only Buildroot filesystem.
+# The loader writes chips/bl702 and log even on writable installations.
+# Only first-time Armbian setup is serialized. Each flash gets a private copy.
 BL706_WORK=
 bl706_prepare_tool() {
-    if [ ! -f "$BFLB_TOOL" ] && [ -f /etc/armbian-release ]; then
-        [ -r "$BL706_DIR/bflb_iot.tar.gz" ] || { echo 'Missing bflb_iot.tar.gz' >&2; return 1; }
-        "$PYTHON" -c 'import serial, Crypto, ecdsa, portalocker, pylink, cklink' 2>/dev/null || bl706_install_deps || return 1
-        tar -xzf "$BL706_DIR/bflb_iot.tar.gz" -C "$BL706_DIR" || return 1
+    if [ -f /etc/armbian-release ] && [ -r "$BL706_DIR/bflb_iot.tar.gz" ]; then
+        exec 7>"${BL706_LOCK:-/run/hubv3-supervisor/bl706.lock}.setup" || return 1
+        flock 7 || return 1
+        if [ ! -f "$BFLB_TOOL" ]; then
+            "$PYTHON" -c 'import serial, Crypto, ecdsa, portalocker, pylink, cklink' 2>/dev/null || bl706_install_deps || return 1
+            tar -xzf "$BL706_DIR/bflb_iot.tar.gz" -C "$BL706_DIR" || return 1
+        fi
+        exec 7>&-
     fi
     [ -r "$BFLB_TOOL" ] || { echo "Missing preinstalled tool: $BFLB_TOOL" >&2; return 1; }
     [ "$BFLB_TOOL" = "$BFLB_IOT_DIR/core/bflb_iot_tool.py" ] || return 0
     awk -F '"' '/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*"/ {
         split($2,v,"[.]"); ok=(v[1]+0>1 || (v[1]+0==1 && (v[2]+0>8 || (v[2]+0==8 && v[3]+0>=6)))); exit
     } END {exit !ok}' "$BFLB_IOT_DIR/config.py" || { echo 'Bouffalo tool 1.8.6 or newer required' >&2; return 1; }
-    if [ ! -w "$BFLB_IOT_DIR/chips/bl702/img_create_iot" ] || [ ! -w "$BFLB_IOT_DIR/chips/bl702/eflash_loader" ]; then
-        BL706_WORK=$(mktemp -d /tmp/bl706-tool.XXXXXX) || return 1
-        cp -R "$BFLB_IOT_DIR" "$BL706_WORK/bflb_iot" || return 1
-        BFLB_TOOL=$BL706_WORK/bflb_iot/core/bflb_iot_tool.py
-    fi
+    BL706_WORK=$(mktemp -d /tmp/bl706-tool.XXXXXX) || return 1
+    cp -R "$BFLB_IOT_DIR" "$BL706_WORK/bflb_iot" || return 1
+    BFLB_TOOL=$BL706_WORK/bflb_iot/core/bflb_iot_tool.py
 }
 
 bl706_cleanup_tool() {

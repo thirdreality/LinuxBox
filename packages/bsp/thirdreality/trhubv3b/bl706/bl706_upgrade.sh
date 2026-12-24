@@ -1,4 +1,5 @@
 #!/bin/sh
+# Last modified: 2026-12-23
 #
 # bl706_upgrade.sh - BL706/BL702 sub-board firmware upgrade (Zigbee / Thread)
 #
@@ -210,7 +211,11 @@ acquire_lock() {
     need flock
     mkdir -p "$(dirname "$LOCK")" || exit 7
     exec 9>"$LOCK" || { echo "ERROR: cannot open lock file $LOCK"; exit 7; }
-    flock -n 9 || { echo "ERROR: another upgrade is running"; exit 3; }
+    # Factory tools and probes still take the original lock exclusively.
+    flock -s -n 9 || { echo "ERROR: another upgrade is running"; exit 3; }
+    case "$1" in zigbee|thread) ;; *) echo "ERROR: invalid target"; exit 1 ;; esac
+    exec 8>"$LOCK.$1" || exit 7
+    flock -n 8 || { echo "ERROR: $1 upgrade is running"; exit 3; }
     LOCKED=1
 }
 
@@ -408,6 +413,8 @@ cleanup() {
         reset_module "$chip"
         sleep 1
     fi
+    # The service pre-start reader takes the same target lock.
+    exec 8>&- 9>&-
     start_services
     bl706_cleanup_tool
     # Keep the image where it is. OTA images live in the supervisor's
@@ -469,7 +476,7 @@ flash_staged() {   # $1=chip [$2=image]
     mkdir -p "$LOGDIR" "$STAGE" || { echo "ERROR: cannot create $LOGDIR / $STAGE"; exit 7; }
     image_available "$img" || { echo "ERROR: missing, unreadable or empty image: $img"; exit 4; }
 
-    acquire_lock
+    acquire_lock "$1"
 
     log="$LOGDIR/$chip-$(date +%Y%m%d-%H%M%S)"
     find "$LOGDIR" -type f -name "$chip-*" -mtime +"$LOG_KEEP_DAYS" -exec rm -f {} \; 2>/dev/null
@@ -561,7 +568,9 @@ doctor() {
     else
         chk "Buildroot tool preinstalled" test -r "$BFLB_TOOL"
     fi
-    for m in serial Crypto ecdsa portalocker pylink cklink; do
+    # UART flashing only needs these four. pylink/cklink are optional
+    # debug-probe backends and are patched to import optionally in 1.8.6.
+    for m in serial Crypto ecdsa portalocker; do
         chk "python module: $m"                         "$PYTHON" -c "import $m"
     done
     chk "stage dir writable ($STAGE)"  sh -c "mkdir -p '$STAGE' && touch '$STAGE/.w' && rm -f '$STAGE/.w'"
@@ -611,7 +620,7 @@ main() {
             ;;
         fetch)
             mkdir -p "$STAGE" || { echo "ERROR: cannot create $STAGE"; exit 7; }
-            acquire_lock
+            acquire_lock "$1"
             fetch_stage "$@"
             exit $?
             ;;
@@ -619,6 +628,7 @@ main() {
             flash_staged "$@"
             ;;
         commit)
+            acquire_lock "$1"
             commit_image "$@"
             ;;
         flash-local)
@@ -626,7 +636,7 @@ main() {
             ;;
         upgrade)
             mkdir -p "$STAGE" || { echo "ERROR: cannot create $STAGE"; exit 7; }
-            acquire_lock
+            acquire_lock "$1"
             fetch_stage "$@" || exit $?
             flash_staged "$1"
             ;;
