@@ -1,0 +1,53 @@
+Subject: [PATCH] wifi: w1: skip shutdown I/O during firmware recovery
+
+The repair worker may be blocked in sdio_claim_host() with the shared
+WiFi/BT mutex held. PID 1 must not wait for this mutex via the PMU path.
+Check before IRQ handling and again before entering the PMU sequence.
+
+diff --git a/drivers/net/wireless/w1/vmac/w1_sdio/w1_sdio.c b/drivers/net/wireless/w1/vmac/w1_sdio/w1_sdio.c
+--- a/drivers/net/wireless/w1/vmac/w1_sdio/w1_sdio.c
++++ b/drivers/net/wireless/w1/vmac/w1_sdio/w1_sdio.c
+@@ -1215,6 +1215,13 @@
+ static void aml_sdio_shutdown(struct device *device)
+ {
+     pr_debug("===>>> enter %s <<<===\n", __func__);
++    /* Recovery can hold wifi_bt_sdio_mutex while waiting for a host
++     * abandoned by a failed TX worker. Avoid both IRQ teardown and PMU
++     * register access on every SDIO function in that state. */
++    if (!READ_ONCE(wifi_sdio_access)) {
++        pr_warn_once("W1: skipping SDIO shutdown during firmware recovery\n");
++        return;
++    }
+     if (wifi_irq_enable == 1) {
+ #if (USE_SDIO_IRQ==1)
+         struct sdio_func *func = g_w1_hwif_sdio.sdio_func_if[SDIO_FUNC1];
+@@ -1229,7 +1236,7 @@
+     }
+     shutdown_i += 1;
+     if (shutdown_i == 1) {
+-        if (wifi_hal_probe_done) {
++        if (wifi_hal_probe_done && READ_ONCE(wifi_sdio_access)) {
+             config_pmu_reg_off();
+         }
+     } else if (shutdown_i == 7) {
+diff --git a/drivers/net/wireless/w1/vmac/wifi_sdio.c b/drivers/net/wireless/w1/vmac/wifi_sdio.c
+--- a/drivers/net/wireless/w1/vmac/wifi_sdio.c
++++ b/drivers/net/wireless/w1/vmac/wifi_sdio.c
+@@ -1594,7 +1594,7 @@
+ 
+ void aml_disable_wifi(void)
+ {
+-    wifi_sdio_access = 0;
++    WRITE_ONCE(wifi_sdio_access, 0);
+     pr_debug("aml_disable_wifi start sdio access %d\n", wifi_sdio_access);
+     aml_sdio_disable_irq(SDIO_FUNC1);
+     config_pmu_reg(AML_W1_WIFI_POWER_OFF);
+@@ -1613,7 +1613,7 @@
+     hal_recovery_init_priv();
+     config_pmu_reg(AML_W1_WIFI_POWER_ON);
+     aml_sdio_enable_irq(SDIO_FUNC1);
+-    wifi_sdio_access = 1;
++    WRITE_ONCE(wifi_sdio_access, 1);
+     pr_debug("aml_enable_wifi start sdio access %d\n", wifi_sdio_access);
+     hal_fw_repair();
+ 

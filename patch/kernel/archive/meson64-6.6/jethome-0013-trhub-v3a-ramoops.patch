@@ -1,0 +1,24 @@
+Subject: [PATCH] arm64: dts: meson: reserve TRHub V3A ramoops storage
+
+TRHub V3L inherits the V3 reservation. V3A includes the common SoC
+board file directly and needs its own reservation for panic and console
+records. Use the same 1 MiB region below the smallest DRAM limit.
+
+diff --git a/arch/arm64/boot/dts/amlogic/meson-axg-thirdreality-trhub-v3a.dts b/arch/arm64/boot/dts/amlogic/meson-axg-thirdreality-trhub-v3a.dts
+--- a/arch/arm64/boot/dts/amlogic/meson-axg-thirdreality-trhub-v3a.dts
++++ b/arch/arm64/boot/dts/amlogic/meson-axg-thirdreality-trhub-v3a.dts
+@@ -87,3 +87,14 @@
+ &uart_B {
+ 	status = "disabled";
+ };
++
++/* Match the TRHub V3/V3B warm-reset crash log layout (see jethome-0007). */
++&{/reserved-memory} {
++	ramoops@7000000 {
++		compatible = "ramoops";
++		reg = <0x0 0x07000000 0x0 0x00100000>;
++		record-size = <0x00020000>;	/* 128 KiB per oops/panic dump */
++		console-size = <0x00080000>;	/* 512 KiB of console history */
++		ecc-size = <16>;
++	};
++};
